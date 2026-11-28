@@ -8,7 +8,7 @@ COMMON := -arch x86_64 -mmacosx-version-min=10.13 -isysroot $(SYSROOT) \
           -I$(SDK_DIR)/Headers \
           -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
           -fno-builtin -fno-common -fno-stack-protector \
-          -mkernel -fapple-kext -O2 -Wall -Wno-unused-parameter -Wno-deprecated-declarations
+          -mkernel -fapple-kext -O2 -Wall -Wno-unused-parameter -Wno-deprecated-declarations -DUSE_PBNT=1
 
 CXXFLAGS := $(COMMON) -std=c++17 -fno-rtti -fno-exceptions
 CFLAGS   := $(COMMON)
