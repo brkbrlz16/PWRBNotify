@@ -10,14 +10,10 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/libkern.h>
 
-#ifndef USE_PBNT
-#define USE_PBNT 0          /* 1 = old behaviour (ACPI Notify) for comparison */
-#endif
-
 #define GPIO_BASE 0xFED81500ULL
 #define GPIO_LEN  0x400
 #define TICK_MS   20
-#define STABLE    2         /* ticks a level must persist (40 ms) */
+#define STABLE    2
 
 class PWRBNotify : public IOHIDEventService {
     OSDeclareDefaultStructors(PWRBNotify)
@@ -30,16 +26,22 @@ class PWRBNotify : public IOHIDEventService {
     volatile uint32_t    *regs  = nullptr;
     uint32_t ticks = 0, prev0 = 0, state = 1, cand = 0, pressTick = 0;
     uint32_t presses = 0, releases = 0, dispatches = 0, lastHoldMs = 0;
-    uint32_t pbntCalls = 0, pbntRet = 0;
 
     static void tick(OSObject *owner, IOTimerEventSource *sender);
     void onTick(IOTimerEventSource *sender);
     void edge(bool pressed);
     void publish();
+    void publishIdentity();
 
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+
+    /* Identity getters. Intentionally no 'override': if the base class
+       declares them they override, otherwise they are harmless. */
+    virtual UInt32 getPrimaryUsagePage() { return 0x0C; }
+    virtual UInt32 getPrimaryUsage()     { return 0x01; }
+    virtual UInt32 getReportInterval()   { return 18000; }
 };
 
 #define super IOHIDEventService
@@ -48,6 +50,35 @@ OSDefineMetaClassAndStructors(PWRBNotify, IOHIDEventService)
 void PWRBNotify::tick(OSObject *owner, IOTimerEventSource *sender)
 {
     static_cast<PWRBNotify *>(owner)->onTick(sender);
+}
+
+void PWRBNotify::publishIdentity()
+{
+    setProperty("PrimaryUsagePage", 0x0C, 32);
+    setProperty("PrimaryUsage", 0x01, 32);
+    setProperty("ReportInterval", 18000, 32);
+    setProperty("HIDServiceGlobalModifiersUsage", 2, 32);
+    setProperty("PressCountTrackingEnabled", true);
+    setProperty("PressCountDoublePressTimeout", 300000, 32);
+    setProperty("PressCountTriplePressTimeout", 600000, 32);
+    setProperty("power-button-usagepage", 0x0C, 32);
+    setProperty("power-button-usage", 0x30, 32);
+    setProperty("Built-In", true);
+
+    OSArray *pairs = OSArray::withCapacity(1);
+    OSDictionary *pair = OSDictionary::withCapacity(2);
+    OSNumber *page = OSNumber::withNumber(0x0C, 32);
+    OSNumber *usage = OSNumber::withNumber(1, 32);
+    if (pairs && pair && page && usage) {
+        pair->setObject("DeviceUsagePage", page);
+        pair->setObject("DeviceUsage", usage);
+        pairs->setObject(pair);
+        setProperty("DeviceUsagePairs", pairs);
+    }
+    if (page) page->release();
+    if (usage) usage->release();
+    if (pair) pair->release();
+    if (pairs) pairs->release();
 }
 
 void PWRBNotify::publish()
@@ -60,8 +91,6 @@ void PWRBNotify::publish()
     setProperty("releases", (unsigned long long)releases, 32);
     setProperty("dispatches", (unsigned long long)dispatches, 32);
     setProperty("last-hold-ms", (unsigned long long)lastHoldMs, 32);
-    setProperty("pbnt-calls", (unsigned long long)pbntCalls, 32);
-    setProperty("pbnt-ret", (unsigned long long)pbntRet, 32);
 }
 
 void PWRBNotify::edge(bool pressed)
@@ -69,23 +98,18 @@ void PWRBNotify::edge(bool pressed)
     if (pressed) { presses++; pressTick = ticks; }
     else         { releases++; lastHoldMs = (ticks - pressTick) * TICK_MS; }
 
-#if USE_PBNT
-    if (pressed) {
-        pbntRet = (uint32_t)dev->evaluateObject("PBNT");
-        pbntCalls++;
-    }
-#else
     AbsoluteTime ts;
     clock_get_uptime(reinterpret_cast<uint64_t *>(&ts));
     dispatchKeyboardEvent(ts, 0x0C, 0x30, pressed ? 1 : 0, 0);
     dispatches++;
-#endif
     publish();
 }
 
 void PWRBNotify::onTick(IOTimerEventSource *sender)
 {
     ticks++;
+    if (ticks == 1 || ticks == 25) publishIdentity();
+
     if (regs) {
         uint32_t v = regs[0];
         prev0 = v;
@@ -109,27 +133,8 @@ bool PWRBNotify::start(IOService *provider)
     dev = OSDynamicCast(IOACPIPlatformDevice, provider);
     if (!dev) return false;
 
-    setProperty("build", "diag4");
-    setProperty("PrimaryUsagePage", 0x0C, 32);
-    setProperty("PrimaryUsage", 1, 32);
-    setProperty("power-button-usagepage", 0x0C, 32);
-    setProperty("power-button-usage", 0x30, 32);
-    setProperty("Built-In", true);
-
-    OSArray *pairs = OSArray::withCapacity(1);
-    OSDictionary *pair = OSDictionary::withCapacity(2);
-    OSNumber *page = OSNumber::withNumber(0x0C, 32);
-    OSNumber *usage = OSNumber::withNumber(1, 32);
-    if (pairs && pair && page && usage) {
-        pair->setObject("DeviceUsagePage", page);
-        pair->setObject("DeviceUsage", usage);
-        pairs->setObject(pair);
-        setProperty("DeviceUsagePairs", pairs);
-    }
-    if (page) page->release();
-    if (usage) usage->release();
-    if (pair) pair->release();
-    if (pairs) pairs->release();
+    setProperty("build", "diag5");
+    publishIdentity();
 
     md = IOMemoryDescriptor::withPhysicalAddress(GPIO_BASE, GPIO_LEN, kIODirectionOutIn);
     if (md) mm = md->map(kIOMapInhibitCache);
@@ -139,6 +144,8 @@ bool PWRBNotify::start(IOService *provider)
 
     if (!super::start(provider))
         return false;
+
+    publishIdentity();   /* base start() may have reset them */
 
     wl = IOWorkLoop::workLoop();
     timer = IOTimerEventSource::timerEventSource(this, &PWRBNotify::tick);
