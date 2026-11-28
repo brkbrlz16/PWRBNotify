@@ -12,8 +12,8 @@
 
 #define GPIO_BASE 0xFED81500ULL
 #define GPIO_LEN  0x400
-#define TICK_MS   20
-#define STABLE    2
+#define TICK_MS   100
+#define STABLE    1
 
 class PWRBNotify : public IOHIDEventService {
     OSDeclareDefaultStructors(PWRBNotify)
@@ -124,7 +124,7 @@ void PWRBNotify::onTick(IOTimerEventSource *sender)
             cand = 0;
         }
     }
-    if ((ticks % 50) == 0) publish();
+
     sender->setTimeoutMS(TICK_MS);
 }
 
