@@ -4,14 +4,22 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
+#include <IOKit/hid/IOHIDEventService.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/libkern.h>
 
-#define GPIO_BASE  0xFED81500ULL
-#define GPIO_LEN   0x400
-#define TICK_MS    10
-#define RUN_TICKS  (3600000 / TICK_MS)   /* 1 hour */
+#ifndef USE_PBNT
+#define USE_PBNT 0          /* 1 = old behaviour (ACPI Notify) for comparison */
+#endif
 
-class PWRBNotify : public IOService {
+#define GPIO_BASE 0xFED81500ULL
+#define GPIO_LEN  0x400
+#define TICK_MS   20
+#define STABLE    2         /* ticks a level must persist (40 ms) */
+
+class PWRBNotify : public IOHIDEventService {
     OSDeclareDefaultStructors(PWRBNotify)
 
     IOWorkLoop           *wl    = nullptr;
@@ -20,11 +28,13 @@ class PWRBNotify : public IOService {
     IOMemoryDescriptor   *md    = nullptr;
     IOMemoryMap          *mm    = nullptr;
     volatile uint32_t    *regs  = nullptr;
-    uint32_t ticks = 0, prev0 = 0, pressTick = 0;
-    uint32_t presses = 0, releases = 0, pbntCalls = 0, pbntRet = 0, lastHoldMs = 0;
+    uint32_t ticks = 0, prev0 = 0, state = 1, cand = 0, pressTick = 0;
+    uint32_t presses = 0, releases = 0, dispatches = 0, lastHoldMs = 0;
+    uint32_t pbntCalls = 0, pbntRet = 0;
 
     static void tick(OSObject *owner, IOTimerEventSource *sender);
     void onTick(IOTimerEventSource *sender);
+    void edge(bool pressed);
     void publish();
 
 public:
@@ -32,8 +42,8 @@ public:
     void stop(IOService *provider) override;
 };
 
-#define super IOService
-OSDefineMetaClassAndStructors(PWRBNotify, IOService)
+#define super IOHIDEventService
+OSDefineMetaClassAndStructors(PWRBNotify, IOHIDEventService)
 
 void PWRBNotify::tick(OSObject *owner, IOTimerEventSource *sender)
 {
@@ -48,58 +58,87 @@ void PWRBNotify::publish()
     setProperty("ticks", (unsigned long long)ticks, 32);
     setProperty("presses", (unsigned long long)presses, 32);
     setProperty("releases", (unsigned long long)releases, 32);
+    setProperty("dispatches", (unsigned long long)dispatches, 32);
     setProperty("last-hold-ms", (unsigned long long)lastHoldMs, 32);
     setProperty("pbnt-calls", (unsigned long long)pbntCalls, 32);
     setProperty("pbnt-ret", (unsigned long long)pbntRet, 32);
 }
 
+void PWRBNotify::edge(bool pressed)
+{
+    if (pressed) { presses++; pressTick = ticks; }
+    else         { releases++; lastHoldMs = (ticks - pressTick) * TICK_MS; }
+
+#if USE_PBNT
+    if (pressed) {
+        pbntRet = (uint32_t)dev->evaluateObject("PBNT");
+        pbntCalls++;
+    }
+#else
+    AbsoluteTime ts;
+    clock_get_uptime(reinterpret_cast<uint64_t *>(&ts));
+    dispatchKeyboardEvent(ts, 0x0C, 0x30, pressed ? 1 : 0, 0);
+    dispatches++;
+#endif
+    publish();
+}
+
 void PWRBNotify::onTick(IOTimerEventSource *sender)
 {
     ticks++;
-    bool changed = false;
-
     if (regs) {
         uint32_t v = regs[0];
-        uint32_t lvl = (v >> 16) & 1, plvl = (prev0 >> 16) & 1;
-        if (lvl != plvl) {
-            if (!lvl) {                       /* pressed (level went low) */
-                presses++;
-                pressTick = ticks;
-                pbntRet = (uint32_t)dev->evaluateObject("PBNT");
-                pbntCalls++;
-            } else {                          /* released */
-                releases++;
-                lastHoldMs = (ticks - pressTick) * TICK_MS;
-            }
-            changed = true;
-        }
         prev0 = v;
+        uint32_t lvl = (v >> 16) & 1;            /* 1 = idle, 0 = pressed */
+        if (lvl != state) {
+            if (++cand >= STABLE) {
+                state = lvl;
+                cand = 0;
+                edge(lvl == 0);
+            }
+        } else {
+            cand = 0;
+        }
     }
-
-    if (changed || (ticks % 100) == 0)
-        publish();
-
-    if (ticks < RUN_TICKS)
-        sender->setTimeoutMS(TICK_MS);
-    else
-        setProperty("done", "polling finished");
+    if ((ticks % 50) == 0) publish();
+    sender->setTimeoutMS(TICK_MS);
 }
 
 bool PWRBNotify::start(IOService *provider)
 {
-    if (!super::start(provider))
-        return false;
-
-    setProperty("build", "diag3");
-
     dev = OSDynamicCast(IOACPIPlatformDevice, provider);
     if (!dev) return false;
+
+    setProperty("build", "diag4");
+    setProperty("PrimaryUsagePage", 0x0C, 32);
+    setProperty("PrimaryUsage", 1, 32);
+    setProperty("power-button-usagepage", 0x0C, 32);
+    setProperty("power-button-usage", 0x30, 32);
+    setProperty("Built-In", true);
+
+    OSArray *pairs = OSArray::withCapacity(1);
+    OSDictionary *pair = OSDictionary::withCapacity(2);
+    OSNumber *page = OSNumber::withNumber(0x0C, 32);
+    OSNumber *usage = OSNumber::withNumber(1, 32);
+    if (pairs && pair && page && usage) {
+        pair->setObject("DeviceUsagePage", page);
+        pair->setObject("DeviceUsage", usage);
+        pairs->setObject(pair);
+        setProperty("DeviceUsagePairs", pairs);
+    }
+    if (page) page->release();
+    if (usage) usage->release();
+    if (pair) pair->release();
+    if (pairs) pairs->release();
 
     md = IOMemoryDescriptor::withPhysicalAddress(GPIO_BASE, GPIO_LEN, kIODirectionOutIn);
     if (md) mm = md->map(kIOMapInhibitCache);
     if (mm) regs = reinterpret_cast<volatile uint32_t *>(mm->getVirtualAddress());
     setProperty("gpio-mapped", (unsigned long long)(regs ? 1 : 0), 32);
-    if (regs) prev0 = regs[0];
+    if (regs) { prev0 = regs[0]; state = (prev0 >> 16) & 1; }
+
+    if (!super::start(provider))
+        return false;
 
     wl = IOWorkLoop::workLoop();
     timer = IOTimerEventSource::timerEventSource(this, &PWRBNotify::tick);
@@ -108,7 +147,6 @@ bool PWRBNotify::start(IOService *provider)
 
     publish();
     timer->setTimeoutMS(TICK_MS);
-    registerService();
     return true;
 }
 
