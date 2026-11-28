@@ -5,15 +5,25 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/hid/IOHIDEventService.h>
+#include <libkern/OSAtomic.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/libkern.h>
+#include "VoodooGPIO.hpp"      /* exact copy from your fork (+ linuxirq.h) */
 
-#define GPIO_BASE 0xFED81500ULL
-#define GPIO_LEN  0x400
-#define TICK_MS   100
-#define STABLE    1
+#ifndef PWRB_IRQ_ONLY
+#define PWRB_IRQ_ONLY 0        /* 0 = shadow mode, 1 = interrupt-only */
+#endif
+
+#define GPIO_BASE    0xFED81500ULL
+#define GPIO_LEN     0x400
+#define TICK_MS      20
+#define STABLE       2
+#define QUIET_TICKS  5          /* 100 ms of idle ends a burst */
+#define PIN_NO       0
+#define INT_EN_BIT   (1u << 11)
+#define INT_MASK_BIT (1u << 12)
 
 class PWRBNotify : public IOHIDEventService {
     OSDeclareDefaultStructors(PWRBNotify)
@@ -27,18 +37,26 @@ class PWRBNotify : public IOHIDEventService {
     uint32_t ticks = 0, prev0 = 0, state = 1, cand = 0, pressTick = 0;
     uint32_t presses = 0, releases = 0, dispatches = 0, lastHoldMs = 0;
 
+    VoodooGPIO *gpio = nullptr;
+    volatile SInt32 irqCount = 0;
+    volatile bool irqFired = false;
+    bool irqReady = false, irqGaveUp = false, burst = false;
+    uint32_t quiet = 0, gpioTries = 0, bursts = 0, rearms = 0, rearmFails = 0;
+    const char *irqStatus = "waiting for VoodooGPIO";
+
     static void tick(OSObject *owner, IOTimerEventSource *sender);
     void onTick(IOTimerEventSource *sender);
     void edge(bool pressed);
     void publish();
     void publishIdentity();
+    void gpioIrq(void *refcon, IOService *nub, int source);
+    bool trySetupIrq();
+    void rearm();
 
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
 
-    /* Identity getters. Intentionally no 'override': if the base class
-       declares them they override, otherwise they are harmless. */
     virtual UInt32 getPrimaryUsagePage() { return 0x0C; }
     virtual UInt32 getPrimaryUsage()     { return 0x01; }
     virtual UInt32 getReportInterval()   { return 18000; }
@@ -86,6 +104,19 @@ void PWRBNotify::publish()
     char b[16];
     snprintf(b, sizeof(b), "%08x", prev0);
     setProperty("pin0", b);
+    if (regs) {
+        snprintf(b, sizeof(b), "%08x", regs[0xFC / 4]);
+        setProperty("int-master", b);
+        snprintf(b, sizeof(b), "%08x", regs[0x2F8 / 4]);
+        setProperty("int-status0", b);
+    }
+    setProperty("mode", PWRB_IRQ_ONLY ? "irq" : "shadow");
+    setProperty("irq-status", irqStatus);
+    setProperty("irq-ready", (unsigned long long)(irqReady ? 1 : 0), 32);
+    setProperty("irq-count", (unsigned long long)irqCount, 32);
+    setProperty("irq-bursts", (unsigned long long)bursts, 32);
+    setProperty("irq-rearms", (unsigned long long)rearms, 32);
+    setProperty("irq-rearm-fails", (unsigned long long)rearmFails, 32);
     setProperty("ticks", (unsigned long long)ticks, 32);
     setProperty("presses", (unsigned long long)presses, 32);
     setProperty("releases", (unsigned long long)releases, 32);
@@ -103,6 +134,88 @@ void PWRBNotify::edge(bool pressed)
     dispatchKeyboardEvent(ts, 0x0C, 0x30, pressed ? 1 : 0, 0);
     dispatches++;
     publish();
+}
+
+/* Interrupt context: no logging, no locks, no property writes. */
+void PWRBNotify::gpioIrq(void *, IOService *, int)
+{
+    OSIncrementAtomic(&irqCount);
+    irqFired = true;
+    if (timer) timer->setTimeoutMS(1);
+}
+
+void PWRBNotify::rearm()
+{
+    if (!gpio || !irqReady) return;
+    rearms++;
+    if (gpio->enableInterrupt(PIN_NO) != kIOReturnSuccess) rearmFails++;
+}
+
+bool PWRBNotify::trySetupIrq()
+{
+    gpioTries++;
+
+    OSDictionary *match = IOService::serviceMatching("VoodooGPIO");
+    if (!match) return false;
+    IOService *svc = IOService::waitForMatchingService(match, 20000000ULL);
+    match->release();
+
+    if (!svc) {
+        if (gpioTries >= 120) { irqGaveUp = true; irqStatus = "VoodooGPIO not found"; }
+        return false;
+    }
+    if (!svc->metaCast("VoodooGPIOAMD")) {
+        irqGaveUp = true;
+        irqStatus = "VoodooGPIO is not the AMD variant";
+        svc->release();
+        return false;
+    }
+
+    /* Bounded test that pin 0's enable/mask bits stick, so the driver's
+       unbounded wait loop in enableInterrupt() cannot hang the machine. */
+    uint32_t both = INT_EN_BIT | INT_MASK_BIT;
+    uint32_t orig = regs[PIN_NO];
+    regs[PIN_NO] = orig | both;
+    bool ok = false;
+    for (int i = 0; i < 2000; i++) {
+        if ((regs[PIN_NO] & both) == both) { ok = true; break; }
+        IODelay(1);
+    }
+    regs[PIN_NO] = orig;
+    if (!ok) {
+        irqGaveUp = true;
+        irqStatus = "pin 0 enable bit does not stick";
+        svc->release();
+        return false;
+    }
+
+    VoodooGPIO *g = static_cast<VoodooGPIO *>(svc);
+    g->setInterruptTypeForPin(PIN_NO, IRQ_TYPE_EDGE_BOTH);
+
+    IOReturn r = g->registerInterrupt(PIN_NO, this,
+        OSMemberFunctionCast(IOInterruptAction, this, &PWRBNotify::gpioIrq), nullptr);
+    if (r != kIOReturnSuccess) {
+        irqGaveUp = true;
+        irqStatus = "registerInterrupt failed";
+        setProperty("irq-reg-ret", (unsigned long long)(uint32_t)r, 32);
+        svc->release();
+        return false;
+    }
+
+    r = g->enableInterrupt(PIN_NO);
+    if (r != kIOReturnSuccess) {
+        g->unregisterInterrupt(PIN_NO);
+        irqGaveUp = true;
+        irqStatus = "enableInterrupt failed";
+        setProperty("irq-en-ret", (unsigned long long)(uint32_t)r, 32);
+        svc->release();
+        return false;
+    }
+
+    gpio = g;               /* keeps the reference from waitForMatchingService */
+    irqReady = true;
+    irqStatus = "armed";
+    return true;
 }
 
 void PWRBNotify::onTick(IOTimerEventSource *sender)
@@ -125,7 +238,38 @@ void PWRBNotify::onTick(IOTimerEventSource *sender)
         }
     }
 
-    sender->setTimeoutMS(TICK_MS);
+    if (!irqReady && !irqGaveUp && regs && ticks >= 100 && (ticks % 50) == 0) {
+        if (trySetupIrq() && (state == 0 || cand != 0)) {
+            burst = true; quiet = 0; bursts++;   /* button already down */
+        }
+        publish();
+    }
+
+    bool keepPolling = true;
+    if (irqReady) {
+        if (irqFired) {
+            irqFired = false;
+            if (!burst) { burst = true; bursts++; }
+            quiet = 0;
+        }
+        if (burst) {
+            bool busy = (state == 0) || (cand != 0);
+            if (busy) quiet = 0; else quiet++;
+            if (quiet >= QUIET_TICKS) {
+                burst = false;
+                rearm();
+                if (((regs[0] >> 16) & 1) == 0) {   /* pressed while re-arming */
+                    burst = true; bursts++; quiet = 0;
+                }
+                publish();
+            }
+        }
+#if PWRB_IRQ_ONLY
+        keepPolling = burst;
+#endif
+    }
+
+    if (keepPolling) sender->setTimeoutMS(TICK_MS);
 }
 
 bool PWRBNotify::start(IOService *provider)
@@ -133,7 +277,7 @@ bool PWRBNotify::start(IOService *provider)
     dev = OSDynamicCast(IOACPIPlatformDevice, provider);
     if (!dev) return false;
 
-    setProperty("build", "diag5");
+    setProperty("build", "diag6");
     publishIdentity();
 
     md = IOMemoryDescriptor::withPhysicalAddress(GPIO_BASE, GPIO_LEN, kIODirectionOutIn);
@@ -145,7 +289,7 @@ bool PWRBNotify::start(IOService *provider)
     if (!super::start(provider))
         return false;
 
-    publishIdentity();   /* base start() may have reset them */
+    publishIdentity();
 
     wl = IOWorkLoop::workLoop();
     timer = IOTimerEventSource::timerEventSource(this, &PWRBNotify::tick);
@@ -159,6 +303,12 @@ bool PWRBNotify::start(IOService *provider)
 
 void PWRBNotify::stop(IOService *provider)
 {
+    irqReady = false;
+    if (gpio) {
+        gpio->unregisterInterrupt(PIN_NO);
+        gpio->release();
+        gpio = nullptr;
+    }
     if (timer) {
         timer->cancelTimeout();
         if (wl) wl->removeEventSource(timer);
