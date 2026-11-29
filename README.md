@@ -68,3 +68,11 @@ Check `hidutil list | grep PWRBNotify` first. If the line is missing or shows us
 ## Name
 
 `PWRBNotify` is a leftover from the first attempt, which called an ACPI notify method. It no longer uses ACPI at all. Renaming means changing the class name, bundle ID and `config.plist` entry together, and it has no functional effect. So the name was kept.
+
+## Credits
+
+- [Acidanthera](https://github.com/acidanthera/MacKernelSDK) – MacKernelSDK.
+- Apple – IOKit and IOHID frameworks and kernel interfaces.
+- [VoodooI2C](https://github.com/VoodooI2C/VoodooI2C) and [VoodooGPIO](https://github.com/VoodooI2C/VoodooGPIO) – Acknowledgement for code originating from their headers in an earlier IRQ-based implementation. Neither project is a dependency of the current polling implementation.
+
+PWRBNotify is an independent, hardware-specific implementation. It is not affiliated with or endorsed by Huawei, Apple, or Acidanthera.
