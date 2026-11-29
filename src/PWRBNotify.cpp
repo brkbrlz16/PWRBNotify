@@ -12,7 +12,7 @@
 
 #define GPIO_BASE 0xFED81500ULL
 #define GPIO_LEN  0x400
-#define IDLE_MS   50           /* poll interval while the button is up  */
+#define IDLE_MS   100           /* poll interval while the button is up  */
 #define HELD_MS   20           /* poll interval while the button is down */
 
 class PWRBNotify : public IOHIDEventService {
