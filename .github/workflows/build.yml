@@ -14,14 +14,8 @@ jobs:
       - name: Fetch MacKernelSDK
         run: git clone --depth 1 https://github.com/acidanthera/MacKernelSDK
 
-      - name: Install iasl
-        run: brew install acpica
-
       - name: Build kext
         run: make
-
-      - name: Build SSDT
-        run: iasl -p build/SSDT-PWRB-NTFY.aml SSDT-PWRB-NTFY.dsl
 
       - name: Verify
         run: |
@@ -35,4 +29,3 @@ jobs:
           name: PWRBNotify
           path: |
             build/PWRBNotify.kext
-            build/SSDT-PWRB-NTFY.aml
