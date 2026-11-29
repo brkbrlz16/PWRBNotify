@@ -13,17 +13,30 @@
 #include "VoodooGPIO.hpp"      /* exact copy from your fork (+ linuxirq.h) */
 
 #ifndef PWRB_IRQ_ONLY
-#define PWRB_IRQ_ONLY 1        /* 1 = interrupt-only, 0 = shadow mode (always polling) */
+#define PWRB_IRQ_ONLY 0        /* probe build: always keep polling */
 #endif
 
 #define GPIO_BASE    0xFED81500ULL
 #define GPIO_LEN     0x400
-#define TICK_MS      20
-#define STABLE       2
-#define QUIET_TICKS  5          /* 100 ms of idle ends a burst */
+#define TICK_MS      5
+#define STABLE       4         /* 20 ms */
+#define QUIET_TICKS  20        /* 100 ms */
 #define PIN_NO       0
 #define INT_EN_BIT   (1u << 11)
 #define INT_MASK_BIT (1u << 12)
+#define TL_SIZE      128
+#define TL_SHOW      60
+
+static const int kTypes[4] = {
+    IRQ_TYPE_LEVEL_LOW, IRQ_TYPE_EDGE_FALLING, IRQ_TYPE_EDGE_RISING, IRQ_TYPE_EDGE_BOTH
+};
+
+struct TLEnt {
+    uint32_t ms;
+    uint32_t val;
+    uint16_t aux;
+    char     tag;
+};
 
 class PWRBNotify : public IOHIDEventService {
     OSDeclareDefaultStructors(PWRBNotify)
@@ -46,6 +59,13 @@ class PWRBNotify : public IOHIDEventService {
     uint32_t quiet = 0, gpioTries = 0, bursts = 0, rearms = 0, rearmFails = 0;
     const char *irqStatus = "waiting for VoodooGPIO";
 
+    TLEnt tl[TL_SIZE];
+    volatile SInt32 tlW = 0;
+    char *tlBuf = nullptr;
+    uint32_t lastV = 0xFFFFFFFF;
+    uint16_t lastAux = 0xFFFF;
+    uint32_t cfgIdx = 0;
+
     static void tick(OSObject *owner, IOTimerEventSource *sender);
     void onTick(IOTimerEventSource *sender);
     void edge(bool pressed);
@@ -54,6 +74,8 @@ class PWRBNotify : public IOHIDEventService {
     void gpioIrq(void *refcon, IOService *nub, int source);
     bool trySetupIrq();
     void rearm();
+    void tlAdd(char tag, uint32_t val, uint16_t aux);
+    uint16_t auxNow();
 
 public:
     bool start(IOService *provider) override;
@@ -70,6 +92,27 @@ OSDefineMetaClassAndStructors(PWRBNotify, IOHIDEventService)
 void PWRBNotify::tick(OSObject *owner, IOTimerEventSource *sender)
 {
     static_cast<PWRBNotify *>(owner)->onTick(sender);
+}
+
+/* master register high byte (EOI etc.) and controller status bit 0 (pins 0-3) */
+uint16_t PWRBNotify::auxNow()
+{
+    if (!regs) return 0;
+    uint32_t m = regs[0xFC / 4];
+    uint32_t s = regs[0x2F8 / 4];
+    return (uint16_t)(((m >> 24) << 8) | (s & 1));
+}
+
+/* Safe from interrupt context. */
+void PWRBNotify::tlAdd(char tag, uint32_t val, uint16_t aux)
+{
+    uint64_t t;
+    clock_get_uptime(&t);
+    SInt32 i = OSIncrementAtomic(&tlW) & (TL_SIZE - 1);
+    tl[i].ms = (uint32_t)(t / 1000000ULL);
+    tl[i].val = val;
+    tl[i].aux = aux;
+    tl[i].tag = tag;
 }
 
 void PWRBNotify::publishIdentity()
@@ -106,12 +149,6 @@ void PWRBNotify::publish()
     char b[16];
     snprintf(b, sizeof(b), "%08x", prev0);
     setProperty("pin0", b);
-    if (regs) {
-        snprintf(b, sizeof(b), "%08x", regs[0xFC / 4]);
-        setProperty("int-master", b);
-        snprintf(b, sizeof(b), "%08x", regs[0x2F8 / 4]);
-        setProperty("int-status0", b);
-    }
     snprintf(b, sizeof(b), "%08x", regArmed);
     setProperty("reg-armed", b);
     snprintf(b, sizeof(b), "%08x", regAtIrq);
@@ -124,11 +161,29 @@ void PWRBNotify::publish()
     setProperty("irq-bursts", (unsigned long long)bursts, 32);
     setProperty("irq-rearms", (unsigned long long)rearms, 32);
     setProperty("irq-rearm-fails", (unsigned long long)rearmFails, 32);
+    setProperty("cfg-idx", (unsigned long long)cfgIdx, 32);
+    setProperty("cfg-legend", "C0=level-low C1=edge-falling C2=edge-rising C3=edge-both");
     setProperty("ticks", (unsigned long long)ticks, 32);
     setProperty("presses", (unsigned long long)presses, 32);
     setProperty("releases", (unsigned long long)releases, 32);
     setProperty("dispatches", (unsigned long long)dispatches, 32);
     setProperty("last-hold-ms", (unsigned long long)lastHoldMs, 32);
+
+    if (tlBuf) {
+        SInt32 w = tlW;
+        int cnt = (w < TL_SHOW) ? w : TL_SHOW;
+        int n = 0;
+        tlBuf[0] = 0;
+        if (cnt > 0) {
+            uint32_t base = tl[(w - cnt) & (TL_SIZE - 1)].ms;
+            for (SInt32 k = w - cnt; k < w && n < 1900; k++) {
+                const TLEnt &e = tl[k & (TL_SIZE - 1)];
+                n += snprintf(tlBuf + n, 2048 - n, "%c%u:%08x/%04x ",
+                              e.tag, (unsigned)(e.ms - base), (unsigned)e.val, (unsigned)e.aux);
+            }
+        }
+        setProperty("timeline", tlBuf);
+    }
 }
 
 void PWRBNotify::edge(bool pressed)
@@ -146,7 +201,9 @@ void PWRBNotify::edge(bool pressed)
 /* Interrupt context: no logging, no locks, no property writes. */
 void PWRBNotify::gpioIrq(void *, IOService *, int)
 {
-    if (regs) regAtIrq = regs[PIN_NO];
+    uint32_t v = regs ? regs[PIN_NO] : 0;
+    regAtIrq = v;
+    tlAdd('I', v, auxNow());
     OSIncrementAtomic(&irqCount);
     irqFired = true;
     if (timer) timer->setTimeoutMS(1);
@@ -155,9 +212,13 @@ void PWRBNotify::gpioIrq(void *, IOService *, int)
 void PWRBNotify::rearm()
 {
     if (!gpio || !irqReady) return;
+    cfgIdx++;
+    gpio->setInterruptTypeForPin(PIN_NO, kTypes[cfgIdx & 3]);
+    tlAdd('C', cfgIdx & 3, auxNow());
     rearms++;
     if (gpio->enableInterrupt(PIN_NO) != kIOReturnSuccess) rearmFails++;
     if (regs) regArmed = regs[PIN_NO];
+    tlAdd('A', regArmed, auxNow());
 }
 
 bool PWRBNotify::trySetupIrq()
@@ -170,7 +231,7 @@ bool PWRBNotify::trySetupIrq()
     match->release();
 
     if (!svc) {
-        if (gpioTries >= 120) { irqGaveUp = true; irqStatus = "VoodooGPIO not found"; }
+        if (gpioTries >= 600) { irqGaveUp = true; irqStatus = "VoodooGPIO not found"; }
         return false;
     }
     if (!svc->metaCast("VoodooGPIOAMD")) {
@@ -199,7 +260,8 @@ bool PWRBNotify::trySetupIrq()
     }
 
     VoodooGPIO *g = static_cast<VoodooGPIO *>(svc);
-    g->setInterruptTypeForPin(PIN_NO, IRQ_TYPE_LEVEL_LOW);
+    g->setInterruptTypeForPin(PIN_NO, kTypes[0]);
+    tlAdd('C', 0, auxNow());
 
     IOReturn r = g->registerInterrupt(PIN_NO, this,
         OSMemberFunctionCast(IOInterruptAction, this, &PWRBNotify::gpioIrq), nullptr);
@@ -222,6 +284,7 @@ bool PWRBNotify::trySetupIrq()
     }
 
     if (regs) regArmed = regs[PIN_NO];
+    tlAdd('A', regArmed, auxNow());
     gpio = g;               /* keeps the reference from waitForMatchingService */
     irqReady = true;
     irqStatus = "armed";
@@ -231,10 +294,16 @@ bool PWRBNotify::trySetupIrq()
 void PWRBNotify::onTick(IOTimerEventSource *sender)
 {
     ticks++;
-    if (ticks == 1 || ticks == 25) publishIdentity();
+    if (ticks == 1 || ticks == 200) publishIdentity();
 
     if (regs) {
         uint32_t v = regs[0];
+        uint16_t aux = auxNow();
+        if (v != lastV || aux != lastAux) {
+            tlAdd('P', v, aux);
+            lastV = v;
+            lastAux = aux;
+        }
         prev0 = v;
         uint32_t lvl = (v >> 16) & 1;            /* 1 = idle, 0 = pressed */
         if (lvl != state) {
@@ -248,7 +317,7 @@ void PWRBNotify::onTick(IOTimerEventSource *sender)
         }
     }
 
-    if (!irqReady && !irqGaveUp && regs && ticks >= 100 && (ticks % 50) == 0) {
+    if (!irqReady && !irqGaveUp && regs && ticks >= 200 && (ticks % 50) == 0) {
         if (trySetupIrq() && (state == 0 || cand != 0)) {
             burst = true; quiet = 0; bursts++;   /* button already down */
         }
@@ -287,8 +356,12 @@ bool PWRBNotify::start(IOService *provider)
     dev = OSDynamicCast(IOACPIPlatformDevice, provider);
     if (!dev) return false;
 
-    setProperty("build", "diag7");
+    setProperty("build", "diag8-probe");
     publishIdentity();
+
+    bzero(tl, sizeof(tl));
+    tlBuf = (char *)IOMalloc(2048);
+    if (tlBuf) tlBuf[0] = 0;
 
     md = IOMemoryDescriptor::withPhysicalAddress(GPIO_BASE, GPIO_LEN, kIODirectionOutIn);
     if (md) mm = md->map(kIOMapInhibitCache);
@@ -328,5 +401,6 @@ void PWRBNotify::stop(IOService *provider)
     if (wl) { wl->release(); wl = nullptr; }
     if (mm) { mm->release(); mm = nullptr; }
     if (md) { md->release(); md = nullptr; }
+    if (tlBuf) { IOFree(tlBuf, 2048); tlBuf = nullptr; }
     super::stop(provider);
 }
