@@ -13,7 +13,7 @@
 #include "VoodooGPIO.hpp"      /* exact copy from your fork (+ linuxirq.h) */
 
 #ifndef PWRB_IRQ_ONLY
-#define PWRB_IRQ_ONLY 0        /* 0 = shadow mode, 1 = interrupt-only */
+#define PWRB_IRQ_ONLY 1        /* 1 = interrupt-only, 0 = shadow mode (always polling) */
 #endif
 
 #define GPIO_BASE    0xFED81500ULL
@@ -40,6 +40,8 @@ class PWRBNotify : public IOHIDEventService {
     VoodooGPIO *gpio = nullptr;
     volatile SInt32 irqCount = 0;
     volatile bool irqFired = false;
+    volatile uint32_t regAtIrq = 0;
+    uint32_t regArmed = 0;
     bool irqReady = false, irqGaveUp = false, burst = false;
     uint32_t quiet = 0, gpioTries = 0, bursts = 0, rearms = 0, rearmFails = 0;
     const char *irqStatus = "waiting for VoodooGPIO";
@@ -110,6 +112,11 @@ void PWRBNotify::publish()
         snprintf(b, sizeof(b), "%08x", regs[0x2F8 / 4]);
         setProperty("int-status0", b);
     }
+    snprintf(b, sizeof(b), "%08x", regArmed);
+    setProperty("reg-armed", b);
+    snprintf(b, sizeof(b), "%08x", regAtIrq);
+    setProperty("reg-at-irq", b);
+
     setProperty("mode", PWRB_IRQ_ONLY ? "irq" : "shadow");
     setProperty("irq-status", irqStatus);
     setProperty("irq-ready", (unsigned long long)(irqReady ? 1 : 0), 32);
@@ -139,6 +146,7 @@ void PWRBNotify::edge(bool pressed)
 /* Interrupt context: no logging, no locks, no property writes. */
 void PWRBNotify::gpioIrq(void *, IOService *, int)
 {
+    if (regs) regAtIrq = regs[PIN_NO];
     OSIncrementAtomic(&irqCount);
     irqFired = true;
     if (timer) timer->setTimeoutMS(1);
@@ -149,6 +157,7 @@ void PWRBNotify::rearm()
     if (!gpio || !irqReady) return;
     rearms++;
     if (gpio->enableInterrupt(PIN_NO) != kIOReturnSuccess) rearmFails++;
+    if (regs) regArmed = regs[PIN_NO];
 }
 
 bool PWRBNotify::trySetupIrq()
@@ -190,7 +199,7 @@ bool PWRBNotify::trySetupIrq()
     }
 
     VoodooGPIO *g = static_cast<VoodooGPIO *>(svc);
-    g->setInterruptTypeForPin(PIN_NO, IRQ_TYPE_EDGE_BOTH);
+    g->setInterruptTypeForPin(PIN_NO, IRQ_TYPE_LEVEL_LOW);
 
     IOReturn r = g->registerInterrupt(PIN_NO, this,
         OSMemberFunctionCast(IOInterruptAction, this, &PWRBNotify::gpioIrq), nullptr);
@@ -212,6 +221,7 @@ bool PWRBNotify::trySetupIrq()
         return false;
     }
 
+    if (regs) regArmed = regs[PIN_NO];
     gpio = g;               /* keeps the reference from waitForMatchingService */
     irqReady = true;
     irqStatus = "armed";
@@ -277,7 +287,7 @@ bool PWRBNotify::start(IOService *provider)
     dev = OSDynamicCast(IOACPIPlatformDevice, provider);
     if (!dev) return false;
 
-    setProperty("build", "diag6");
+    setProperty("build", "diag7");
     publishIdentity();
 
     md = IOMemoryDescriptor::withPhysicalAddress(GPIO_BASE, GPIO_LEN, kIODirectionOutIn);
