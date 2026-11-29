@@ -9,7 +9,7 @@ A small macOS kext that makes the power button on a **Huawei MateBook 16 (Ryzen 
 
 # Disclaimer
 
-> **Machine-specific.** The GPIO address and pin come from this laptop's firmware. Do not expect it to work on other machines without checking their ACPI tables. **Use and experiment at your own risk.**
+**Machine-specific.** The GPIO address and pin come from this laptop's firmware. Do not expect it to work on other machines without checking their ACPI tables. **Use and experiment at your own risk.**
 
 ## The problem
 
