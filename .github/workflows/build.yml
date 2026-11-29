@@ -1,3 +1,4 @@
+
 name: Build PWRBNotify
 
 on:
@@ -24,8 +25,13 @@ jobs:
           nm -g build/PWRBNotify.kext/Contents/MacOS/PWRBNotify | grep -E "kmod_info|_start|_stop" || true
           ls -R build
 
-      - uses: actions/upload-artifact@v4
+      - name: Zip kext
+        run: |
+          cd build
+          zip -r PWRBNotify.zip PWRBNotify.kext
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
         with:
           name: PWRBNotify
-          path: |
-            build/PWRBNotify.kext
+          path: build/PWRBNotify.zip
