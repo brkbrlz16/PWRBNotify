@@ -1,3 +1,5 @@
+# Note: This project in not maintained anymore and its code was merged into [HuaweiSMC](https://github.com/brkbrlz16/HuaweiSMC) and its GUI companion [HuaweiSMCGUI](https://github.com/brkbrlz16/HuaweiSMCGUI).
+
 # PWRBNotify
 
 A small macOS kext that makes the power button on a **Huawei MateBook 16 (Ryzen 7 5800H) Hackintosh** behave like a real non-Touch ID MacBook's:
