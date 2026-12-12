@@ -1,4 +1,4 @@
-# Note: This project in not maintained anymore and its code was merged into [HuaweiSMC](https://github.com/brkbrlz16/HuaweiSMC) and its GUI companion [HuaweiSMCGUI](https://github.com/brkbrlz16/HuaweiSMCGUI).
+# Note: This project is not maintained anymore and its code was merged into [HuaweiSMC](https://github.com/brkbrlz16/HuaweiSMC) and its GUI companion [HuaweiSMCGUI](https://github.com/brkbrlz16/HuaweiSMCGUI).
 
 # PWRBNotify
 
